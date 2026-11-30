@@ -3,6 +3,7 @@
 // This bus is separate from the working I2C2 sensor-probe bus (PF0/PF1).
 // Initial diagnostic only, NOT a calibrated product acquisition driver.
 #include "aht21_probe.h"
+#include "sensor_samples.h"
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -185,6 +186,14 @@ void Aht21Task(void *) {
             }
         }
         g_aht_calibrated = (g_aht_status & 0x08u) ? 1u : 0u;
+        const bool valid = g_aht_sample_valid && g_aht_crc_ok;
+        const EnvironmentalSample sample = {
+            HAL_GetTick(),
+            valid ? g_aht_temperature_centi_c : 0,
+            valid ? g_aht_humidity_centi_pct : 0u,
+            valid
+        };
+        publish_environment_sample(&sample);
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(2000));
     }
 }

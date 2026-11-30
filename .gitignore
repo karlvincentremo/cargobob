@@ -4,3 +4,4 @@ __pycache__/
 .env
 .env.*
 !.env.example
+include/network_config.h

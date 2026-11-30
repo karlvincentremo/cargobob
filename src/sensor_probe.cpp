@@ -5,6 +5,7 @@
 // AP3216C = I2C address 0x1E. An I2C ACK alone is NOT a full sensor test.
 // AHT21/AHT-series is on a separate software I2C bus; not probed here.
 #include "sensor_probe.h"
+#include "sensor_samples.h"
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -255,6 +256,27 @@ void SensorProbeTask(void *)
             g_i2c2_last_error = HAL_I2C_GetError(&s_i2c2);
         }
 
+        OpticalMotionSample sample = {};
+        sample.completed_ms = HAL_GetTick();
+        sample.light_valid = g_ap3216c_sample_valid;
+        sample.proximity_valid = g_ap3216c_sample_valid && g_ap3216c_ps_valid;
+        sample.motion_valid = g_imu_sample_valid;
+        if (sample.light_valid) {
+            sample.light_raw = g_ap3216c_als_raw;
+        }
+        if (sample.proximity_valid) {
+            sample.proximity_raw = g_ap3216c_ps_raw;
+            sample.object_near = g_ap3216c_object_near;
+        }
+        if (sample.motion_valid) {
+            sample.accel_raw[0] = g_accel_x_raw;
+            sample.accel_raw[1] = g_accel_y_raw;
+            sample.accel_raw[2] = g_accel_z_raw;
+            sample.gyro_raw[0] = g_gyro_x_raw;
+            sample.gyro_raw[1] = g_gyro_y_raw;
+            sample.gyro_raw[2] = g_gyro_z_raw;
+        }
+        publish_optical_motion_sample(&sample);
         vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(2000));
     }
 }

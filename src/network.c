@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "FreeRTOS.h"
+#include "queue.h"
 #include "task.h"
 #include "stm32f4xx_hal.h"
 #include "lwip/apps/mqtt.h"
@@ -25,7 +26,9 @@ enum {
     FRAME_QUEUE_LENGTH = 4,
     WIFI_RETRY_MS = 5000,
     DHCP_TIMEOUT_MS = 30000,
-    MQTT_RETRY_MS = 5000
+    MQTT_RETRY_MS = 5000,
+    COMMAND_QUEUE_SIZE = 8,
+    COMMAND_PAYLOAD_MAX = CARGOBOB_COMMAND_ID_MAX + sizeof(" disarm") - 1
 };
 
 typedef enum {
@@ -52,6 +55,20 @@ static bool connecting;
 static bool wifi_link;
 static bool status_valid;
 static unsigned last_status;
+static bool command_subscribed;
+static bool subscribe_pending;
+static uint32_t subscribe_retry_at;
+static size_t command_size;
+static char incoming_command[COMMAND_PAYLOAD_MAX + 1];
+
+typedef struct {
+    AlarmCommand command;
+    AlarmResult result;
+    AlarmStatus status;
+} AlarmAcknowledgment;
+
+static QueueHandle_t command_queue;
+static QueueHandle_t acknowledgment_queue;
 
 static uint8_t frames[FRAME_QUEUE_LENGTH][FRAME_SIZE];
 static uint16_t frame_sizes[FRAME_QUEUE_LENGTH];
@@ -124,12 +141,141 @@ static err_t initialize_interface(struct netif *interface)
     return ERR_OK;
 }
 
+bool cargobob_command_queues_init(void)
+{
+    command_queue = xQueueCreate(COMMAND_QUEUE_SIZE, sizeof(AlarmCommand));
+    acknowledgment_queue = xQueueCreate(COMMAND_QUEUE_SIZE, sizeof(AlarmAcknowledgment));
+    if (!command_queue || !acknowledgment_queue) {
+        return false;
+    }
+    return true;
+}
+
+bool cargobob_receive_command(AlarmCommand *command)
+{
+    // Leave space for this command's acknowledgment before applying it.
+    return uxQueueSpacesAvailable(acknowledgment_queue) > 0 &&
+           xQueueReceive(command_queue, command, 0) == pdTRUE;
+}
+
+void cargobob_acknowledge_command(const AlarmCommand *command, AlarmResult result, AlarmStatus status)
+{
+    const AlarmAcknowledgment acknowledgment = { *command, result, status };
+    xQueueSend(acknowledgment_queue, &acknowledgment, 0);
+}
+
+static void command_started(void *context, const char *topic, u32_t length)
+{
+    (void)context;
+    command_size = strcmp(topic, CARGOBOB_MQTT_TOPIC_ROOT "/cmd/alarm") == 0 &&
+                   length > 0 && length <= COMMAND_PAYLOAD_MAX ? 0 : sizeof incoming_command;
+}
+
+static void command_data(void *context, const u8_t *payload, u16_t length, u8_t flags)
+{
+    (void)context;
+    if (command_size > COMMAND_PAYLOAD_MAX ||
+        length > COMMAND_PAYLOAD_MAX - command_size) {
+        command_size = sizeof incoming_command;
+        return;
+    }
+    memcpy(incoming_command + command_size, payload, length);
+    command_size += length;
+    if (!(flags & MQTT_DATA_FLAG_LAST)) {
+        return;
+    }
+    // Prevent embedded NULs from hiding additional payload bytes.
+    if (memchr(incoming_command, '\0', command_size)) {
+        return;
+    }
+    incoming_command[command_size] = '\0';
+    const char *separator = strchr(incoming_command, ' ');
+    const size_t id_size = separator ? (size_t)(separator - incoming_command) : command_size;
+    if (id_size == 0 || id_size > CARGOBOB_COMMAND_ID_MAX) {
+        return;
+    }
+    for (size_t index = 0; index < id_size; ++index) {
+        const char c = incoming_command[index];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+            return;
+        }
+    }
+    AlarmCommand command = {0};
+    memcpy(command.id, incoming_command, id_size);
+    const char *action = separator ? separator + 1 : "";
+    if (strcmp(action, "arm") == 0) {
+        command.action = ALARM_COMMAND_ARM;
+    } else if (strcmp(action, "disarm") == 0) {
+        command.action = ALARM_COMMAND_DISARM;
+    } else if (strcmp(action, "mute") == 0) {
+        command.action = ALARM_COMMAND_MUTE;
+    }
+    // The Control task serializes valid and invalid requests and captures actual state.
+    xQueueSend(command_queue, &command, 0);
+}
+
+static void command_subscription_changed(void *context, err_t result)
+{
+    (void)context;
+    subscribe_pending = false;
+    command_subscribed = result == ERR_OK;
+}
+
+static const char *json_bool(bool value)
+{
+    return value ? "true" : "false";
+}
+
+static const char *state_name(OpeningState state)
+{
+    switch (state) {
+    case WAITING_FOR_COVER: return "waiting_for_cover";
+    case OPENING_ARMED: return "armed";
+    case OPENING_ALERT: return "alert";
+    case OPENING_DISARMED: return "disarmed";
+    }
+    return "unknown";
+}
+
+static bool is_armed(AlarmStatus status)
+{
+    return status.state == OPENING_ARMED || status.state == OPENING_ALERT;
+}
+
+static void publish_pending_acknowledgment(void)
+{
+    AlarmAcknowledgment acknowledgment;
+    if (xQueuePeek(acknowledgment_queue, &acknowledgment, 0) != pdTRUE) {
+        return;
+    }
+    static const char *const actions[] = { "invalid", "arm", "disarm", "mute" };
+    static const char *const results[] = { "applied", "no_active_alert", "invalid_action" };
+    const AlarmStatus status = acknowledgment.status;
+    char payload[256];
+    const int size = snprintf(payload, sizeof payload,
+        "{\"id\":\"%s\",\"requested\":\"%s\",\"accepted\":%s,\"result\":\"%s\","
+        "\"state\":\"%s\",\"armed\":%s,\"opening\":%s,\"muted\":%s,\"buzzer_enabled\":%s}",
+        acknowledgment.command.id, actions[acknowledgment.command.action],
+        json_bool(acknowledgment.result == ALARM_COMMAND_APPLIED), results[acknowledgment.result],
+        state_name(status.state), json_bool(is_armed(status)), json_bool(status.state == OPENING_ALERT),
+        json_bool(status.muted), json_bool(status.buzzer_enabled));
+    if (size <= 0 || (size_t)size >= sizeof payload) {
+        xQueueReceive(acknowledgment_queue, &acknowledgment, 0);
+    } else if (mqtt_publish(client, CARGOBOB_MQTT_TOPIC_ROOT "/ack",
+                            payload, (u16_t)size, 1, 0, NULL, NULL) == ERR_OK) {
+        xQueueReceive(acknowledgment_queue, &acknowledgment, 0);
+    }
+}
+
 static void mqtt_changed(mqtt_client_t *instance, void *context, mqtt_connection_status_t state)
 {
     (void)instance;
     (void)context;
     connecting = false;
     status_valid = false;
+    command_subscribed = subscribe_pending = false;
+    subscribe_retry_at = HAL_GetTick();
     mqtt_retry_at = HAL_GetTick() + MQTT_RETRY_MS;
     cargobob_network_state = state == MQTT_CONNECT_ACCEPTED ? NETWORK_ONLINE : NETWORK_MQTT_WAIT;
 }
@@ -141,6 +287,7 @@ static void stop_link(uint32_t now)
         mqtt_disconnect(client);
     }
     connecting = status_valid = wifi_link = false;
+    command_subscribed = subscribe_pending = false;
     netif_set_link_down(&wifi_netif);
     dhcp_stop(&wifi_netif);
     netif_set_addr(&wifi_netif, IP4_ADDR_ANY4, IP4_ADDR_ANY4, IP4_ADDR_ANY4);
@@ -162,6 +309,7 @@ void cargobob_network_init(void)
         cargobob_network_state = NETWORK_FAULT;
         return;
     }
+    mqtt_set_inpub_callback(client, command_started, command_data, NULL);
     netif_set_default(&wifi_netif);
     netif_set_up(&wifi_netif);
     rw007_set_receiver(receive_frame);
@@ -224,14 +372,17 @@ void cargobob_network_poll(void)
         connecting = mqtt_client_connect(client, &broker, CARGOBOB_MQTT_PORT,
                                          mqtt_changed, NULL, &broker_info) == ERR_OK;
     }
+    if (mqtt_client_is_connected(client)) {
+        if (!command_subscribed && !subscribe_pending && (int32_t)(now - subscribe_retry_at) >= 0) {
+            subscribe_retry_at = now + MQTT_RETRY_MS;
+            subscribe_pending = mqtt_subscribe(client, CARGOBOB_MQTT_TOPIC_ROOT "/cmd/alarm", 1,
+                                               command_subscription_changed, NULL) == ERR_OK;
+        }
+        publish_pending_acknowledgment();
+    }
 }
 
-static const char *json_bool(bool value)
-{
-    return value ? "true" : "false";
-}
-
-void cargobob_network_publish(const SensorSnapshot *sample, bool armed, bool opening, bool muted)
+void cargobob_network_publish(const SensorSnapshot *sample, AlarmStatus alarm)
 {
     if (!configured || !wifi_link || !dhcp_supplied_address(&wifi_netif) ||
         !mqtt_client_is_connected(client)) {
@@ -239,11 +390,14 @@ void cargobob_network_publish(const SensorSnapshot *sample, bool armed, bool ope
     }
 
     char json[480];
-    const unsigned status = (armed ? 1u : 0u) | (opening ? 2u : 0u) | (muted ? 4u : 0u);
+    const unsigned status = (unsigned)alarm.state | (alarm.muted ? 4u : 0u) |
+                            (alarm.buzzer_enabled ? 8u : 0u);
     if (!status_valid || status != last_status) {
         const int length = snprintf(json, sizeof json,
-            "{\"online\":true,\"armed\":%s,\"opening\":%s,\"muted\":%s}",
-            json_bool(armed), json_bool(opening), json_bool(muted));
+            "{\"online\":true,\"state\":\"%s\",\"armed\":%s,\"opening\":%s,"
+            "\"muted\":%s,\"buzzer_enabled\":%s}",
+            state_name(alarm.state), json_bool(is_armed(alarm)), json_bool(alarm.state == OPENING_ALERT),
+            json_bool(alarm.muted), json_bool(alarm.buzzer_enabled));
         if (length > 0 && (size_t)length < sizeof json &&
             mqtt_publish(client, CARGOBOB_MQTT_TOPIC_ROOT "/status",
                          json, (u16_t)length, 1, 1, NULL, NULL) == ERR_OK) {

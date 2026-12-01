@@ -16,6 +16,8 @@ enum {
     PACKET_MAX = FRAME_MAX + PACKET_HEADER,
     COMMAND_TIMEOUT_MS = 3000,
     EVENT_TIMEOUT_MS = 100,
+    LINK_CHECK_INTERVAL_MS = 8000,
+    LINK_CHECK_FAILURE_LIMIT = 2,
     SSID_MAX = 32,
     PASSWORD_MAX = 31,
     PACKET_ETHERNET = 1,
@@ -27,6 +29,7 @@ enum {
     CMD_MAC = 2,
     CMD_SCAN = 6,
     CMD_JOIN = 7,
+    CMD_GET_RSSI = 13,
     EVENT_CONNECTED = 1,
     EVENT_CONNECT_FAILED = 2,
     EVENT_DISCONNECTED = 3,
@@ -56,6 +59,9 @@ static uint8_t rx_data[PACKET_MAX];
 static uint16_t sequence;
 static bool pending_rx;
 static bool connected;
+static int32_t station_rssi;
+static uint32_t last_link_check_ms;
+static unsigned link_check_failures;
 static bool scan_done;
 static bool ap_found;
 static AccessPoint selected_ap;
@@ -196,6 +202,11 @@ static void dispatch(uint16_t received_length)
             command_ok = length >= 18;
             if (command_ok) {
                 memcpy(received_mac, payload + 12, sizeof received_mac);
+            }
+        } else if (id == CMD_GET_RSSI && command_ok) {
+            command_ok = length >= 16;
+            if (command_ok) {
+                station_rssi = (int32_t)read32(payload + 12);
             }
         }
     }
@@ -366,6 +377,8 @@ bool rw007_join(const char *ssid, const char *password, uint8_t mac[6])
         rw007_poll();
         vTaskDelay(1);
     }
+    last_link_check_ms = HAL_GetTick();
+    link_check_failures = 0;
     return connected;
 }
 
@@ -389,6 +402,16 @@ bool rw007_send(const uint8_t *frame, size_t size)
 
 bool rw007_link_up(void)
 {
+    if (connected && HAL_GetTick() - last_link_check_ms >= LINK_CHECK_INTERVAL_MS) {
+        last_link_check_ms = HAL_GetTick();
+        // A reset module can stop sending disconnect events. Confirm association
+        // with a reply carrying a valid 2.4 GHz station signal measurement.
+        if (command(CMD_GET_RSSI, NULL, 0) && station_rssi >= -127 && station_rssi <= -2) {
+            link_check_failures = 0;
+        } else if (++link_check_failures >= LINK_CHECK_FAILURE_LIMIT) {
+            connected = false;
+        }
+    }
     return connected;
 }
 

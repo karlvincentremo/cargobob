@@ -1,143 +1,151 @@
 # CargoBob
 
-CargoBob is a BCA182 Project 2 starter for monitoring cargo condition and tampering on the RT-Spark (Spark-1) STM32F407 board.
+CargoBob is a BCA182 Project 2 prototype that monitors a package using the
+onboard sensors of the RT-Spark Spark-1 HW1.1 STM32F407 board. It detects
+possible box openings, sounds a local alarm, and streams cargo conditions
+and handling data to Grafana.
 
-## Build
+## What works
 
-Open this folder in VS Code with the PlatformIO extension installed and select **PlatformIO > Build**, or run `pio run` from the project folder. The build uses STM32CubeF4 HAL and its bundled FreeRTOS kernel, GCC Cortex-M4F port, and heap_4 allocator.
+- Temperature and relative humidity from the AHT21.
+- Package opening detection using the AP3216C light and proximity sensor.
+- Rotation activity and estimated tilt from level using the ICM20608.
+- Repeating buzzer alarm, local mute with **KEY_UP**, and remote MQTT
+  commands with acknowledgments from the board.
+- Live telemetry and alarm history through **CargoBob → MQTT → InfluxDB → Grafana**.
+- Automatic recovery after broker interruption or a reset of the onboard
+  Wi-Fi module. Local sensing and alarm control continue during reconnection.
 
-The `black_f407zg` PlatformIO manifest, 16 MHz clock assumption, and ST-LINK settings are provisional. Verify the exact MCU, board revision, oscillator and clock setup, memory layout, startup files, and debugger against the assigned board before uploading. The default build leaves peripheral GPIO and buses unconfigured.
+## Build and upload
 
-## Firmware starter
+Open the project in VS Code with PlatformIO, or run the commands from
+the project folder with PlatformIO Core on your path.
 
-| Task | Period | Priority | Stack (words) | Current behavior |
-| --- | --- | --- | --- | --- |
-| Acquire | 2 s | 2 | 256 | Combines the latest completed probe cycles into a sensor snapshot |
-| Control | 50 ms | 3 | 256 | Reads the shared snapshot and increments a debugger counter |
-| Communicate | 5 s | 1 | 384 | Reads the shared snapshot for future MQTT publishing |
+| Environment | Use |
+| --- | --- |
+| `cargobob_f407zg` | Generic STM32F407 build with board-specific I/O disabled |
+| `cargobob_spark1_hw11` | Spark-1 sensors, local alarm, and debugger inspection |
+| `cargobob_spark1_wifi` | Spark-1 sensors, local alarm, Wi-Fi, and MQTT control |
 
-Each probe publishes its latest completed cycle to a one-entry queue. The acquisition task combines the two results, preserving their separate completion times and validity flags. Control and communications both peek at the combined queue, so neither consumes the other's data. Inspect `cargobob_control_snapshot`, `cargobob_telemetry_snapshot`, and `cargobob_boot_error` in the debugger. Use validity flags before reading the corresponding values. The default build has no sensor readings. The optional profile below exposes sensor diagnostics in the debugger. The Spark-1 profiles drive the red LED and buzzer for the opening test. The Wi-Fi profile adds MQTT publishing.
+```powershell
+pio run -e cargobob_spark1_wifi
+pio run -e cargobob_spark1_wifi -t upload
+```
 
-## Board inventory to verify
+Use a USB data cable connected to **USB DBG** for onboard ST-LINK upload.
+The Spark-1 profiles use the provisional `black_f407zg` manifest with the
+16 MHz clock assumed by this build. Confirm the target and pinout before
+using the firmware on a different board revision.
 
-| Component from the brief | CargoBob use | Pending physical verification |
-| --- | --- | --- |
-| AHT10 | Temperature and relative humidity | Fitted part, bus instance, pins, and address |
-| AP3216C | Light and proximity changes to flag a possible opening | Fitted part, bus instance, pins, and address |
-| ICM20608 | Acceleration and gyroscope axes for impact, motion, and orientation | Fitted part, bus, pins, address or chip select, and installed axis orientation |
-| Pushbuttons, LED/RGB, and buzzer | Acknowledge locally and indicate alarm state | GPIOs, active levels, and startup state |
-| LCD, LED matrix, and IR receiver | Inspect for status or input use | Fitment, interfaces, pins, and driver availability |
-| Wi-Fi and diagnostic serial | MQTT and bring-up logs | Module, interface, pins, and compatible drivers |
-| RTC, SPI Flash, and microSD | Inspect for timestamps, settings, or buffering | Fitment, buses, pin assignments, and available media |
-
-Record the schematic or board evidence and results for each item. Add a verified HAL/LL board layer before connecting actuators or initializing buses.
-
-## Local opening alert bench test
-
-Three trials with the board covered and uncovered gave these valid readings:
-
-| Condition | Light raw | Proximity raw |
-| --- | --- | --- |
-| Covered | 0 | 112–134 |
-| Uncovered | 52–54 | 0–12 |
-
-The Spark-1 bench firmware starts in `WAITING_FOR_COVER`. Two distinct valid
-optical samples with light below 25 and proximity above 60 arm the test.
-Two consecutive valid samples with light at least 25 and proximity at most
-60 trigger `OPENING_ALERT`. Covering the board again for two valid samples
-clears the LED and rearms it. An invalid or ambiguous sample breaks the
-confirmation streak. The same optical sample counts only once.
-
-Watch `cargobob_opening_state` and the onboard red PF12 LED. The test uses
-active-low LED logic, modeled on the contributor's startup output level.
-Confirm LED polarity on the actual board during the first run. Automatic
-arming and clearing are for the bench test. Remote commands are still pending.
-
-An opening starts a repeating 2 kHz buzzer alarm with half a second
-of sound followed by half a second of silence. The buzzer uses PB0
-(TIM3 channel 3); TIM3 is reserved by this profile. The alarm stops when
-two valid covered samples clear the opening alert. Keep the debugger
-running to hear it. If it is silent, inspect
-`cargobob_buzzer_ready` and `cargobob_opening_state`. Verify the buzzer on
-the actual board.
-
-Press the onboard **KEY_UP** button (PC5, active-low) to mute the buzzer
-during the current opening alert. Hold it for about a quarter second during
-the bench test so the firmware can register a stable press. Muting keeps
-the opening state and LED indication active. Cover the board again to clear
-the alert and rearm the buzzer for the next opening. In Watch, check
-`cargobob_alarm_muted` after pressing KEY_UP.
-
-## Planned data and control flow
-
-The sensor task will read and validate all fitted sensors, sampling the IMU faster than the environmental sensors. Thresholds and persistence will be set from closed-box, open-box, stationary, and controlled-motion measurements. CargoBob will start disarmed with outputs off once the output driver is integrated. KEY_UP mutes the current alarm. New alarms after rearming can sound again.
-
-The Wi-Fi profile publishes to `telemetry` and `status`. Remote control via `cmd/alarm` and `ack` remains planned. The intended commands are `arm`, `disarm`, and `mute`, with validation and an acknowledgment of the applied state.
-
-An MQTT subscriber will validate telemetry and write timestamped measurements to InfluxDB. Use a reliable device timestamp when available or the ingestion receipt time with the device sequence and uptime preserved. Grafana will show temperature, humidity, light, proximity, motion, alarm events, connectivity, last received data, and requested versus applied output state.
-
-## Wi-Fi and MQTT bring-up
-
-The experimental `cargobob_spark1_wifi` profile uses the onboard RW007
-through STM32 HAL SPI2. It uses the pinned lwIP 2.2.1 IPv4/DHCP and MQTT
-client in the existing FreeRTOS communications task. Local sensing and
-alarms retain their own tasks during retries. The regular
-`cargobob_spark1_hw11` profile remains the standalone bench build.
+### Configure Wi-Fi and MQTT
 
 1. Copy `include/network_config.example.h` to `include/network_config.h`.
-   Fill in the 2.4 GHz WPA2-AES Wi-Fi credentials and the private broker's
-   numeric IPv4 address, port, and optional broker credentials. Choose a
-   unique client ID and topic root. The RW007 interface used here supports
-   up to 31 password bytes. The local file is ignored by Git. With the
-   example defaults, the Wi-Fi profile leaves networking idle.
-2. Use a lab LAN and a broker reachable from that Wi-Fi network. The
-   development MQTT transport is plaintext; keep it on a trusted private
-   network. The board needs DHCP and the broker needs to listen on its LAN
-   address. Use the broker's LAN address in the header.
-3. Build the profile with `pio run -e cargobob_spark1_wifi`. The first
-   build fetches the pinned lwIP dependency. Select this environment
-   explicitly before uploading or debugging.
-4. Subscribe with an MQTT client to the configured topic root followed by
-   `/#`. The firmware attempts a publish every five seconds. Open, mute,
-   and cover the box to exercise the status messages.
+   Enter the 2.4 GHz WPA2-AES network, Wi-Fi password, private broker IPv4
+   address, and broker credentials. Choose a unique client ID and topic
+   root. The RW007 host interface here supports a Wi-Fi password of up to
+   31 bytes. Networking stays idle with the blank template.
+2. Start an authenticated MQTT broker reachable from the board. Allow the
+   device account to publish telemetry, status, and acknowledgments and
+   subscribe to commands. Give command publishing to the operator account
+   and reject retained commands at the broker. Use a trusted lab LAN for
+   this plaintext MQTT connection.
+3. Build and upload the Wi-Fi profile. Subscribe to `<topic-root>/#` to
+   inspect live readings. If the board cannot reach a PC-hosted broker,
+   check that both devices are on the same Wi-Fi and the broker is bound to
+   the PC address used in the header.
 
-| Topic suffix | Payload |
+The filled-in header is ignored by Git. Keep broker passwords, database
+tokens, and recorded telemetry in your local setup.
+
+## Alarm and MQTT control
+
+At power-up the board waits for the cover. Two distinct valid optical
+samples with light below 25 and proximity above 60 arm detection.
+Two consecutive valid samples trigger the alert when proximity is at most
+20, or when light is at least 25 and proximity is at most 60. The proximity-only
+condition handles an opening in a dark room. The thresholds are raw counts
+tuned for the prototype enclosure.
+
+To test, cover the board for about six seconds, then uncover it and listen
+for repeating beeps. Hold **KEY_UP** briefly to silence the current opening
+while the alert stays active. Re-covering clears the alert and rearms it.
+
+| Topic suffix | Purpose |
 | --- | --- |
-| `telemetry` | Sequence, uptime and probe completion times in ms, temperature and humidity in hundredths, raw optical and motion readings, and validity flags. Ignore values whose validity flags are false. Divide the temperature and humidity fields by 100 for degrees Celsius and percent RH. |
-| `status` | Retained online, armed, opening, and muted state. The broker's last will reports offline if it loses the connection. |
+| `telemetry` | Sample sequence, board uptime, sensor completion times, readings, and validity flags. The Wi-Fi firmware attempts a publish every five seconds. |
+| `status` | Retained online, alarm mode, armed, opening, muted, and buzzer-enabled state. The broker last will reports the device offline after a lost connection. |
+| `cmd/alarm` | Publish a request ID followed by one space and `arm`, `disarm`, or `mute`. Use QoS 1 without retain and a unique ID of 1–36 ASCII letters, digits, hyphens, or underscores. |
+| `ack` | Board response with `id`, `requested`, `accepted`, `result`, `state`, `armed`, `opening`, `muted`, and `buzzer_enabled`. Match the request ID to confirm the action. |
 
-In the debugger, watch `cargobob_network_state`, `cargobob_mqtt_telemetry_sent`,
-and `cargobob_mqtt_status_sent`. The counters show publishes accepted by the
-local MQTT client. Verify arrival with a broker subscriber. If the connection
-fails, use the network state to determine whether the failure is during
-association, DHCP, or MQTT. Physical board and broker testing is still pending.
+For example, send `demo-01 disarm` to `<topic-root>/cmd/alarm`.
+Disarm clears the alert and disables automatic rearming. Arm enables
+detection again, starting with cover confirmation if disarmed. Mute is
+accepted during an active alert.
 
-The SPI wiring comes from the
-[Spark-1 MQTT board project](https://github.com/RT-Thread-Studio/sdk-bsp-stm32f407-spark/tree/4c284fc3efb2b4c64d16973b032bcab5518a4523/projects/05_iot_mqtt).
-SPI2 uses PB13 for SCK, PC2 for MISO, and PC3 for MOSI. PF10 is Wi-Fi CS,
-PG11 is INT/BUSY, and PG15 is reset. PB12 keeps the shared SPI NOR flash
-deselected. The protocol implementation is based on the
-[RW007 host driver](https://github.com/RT-Thread-packages/rw007/tree/94df57f856bc2e8661022a379aa1c3d6a3bc5149).
-See `third_party` for license information.
+## InfluxDB and Grafana
 
-## Verification to record
+The local MQTT reader uses the PC's receipt time for InfluxDB timestamps
+and keeps board uptime and sample sequence as fields. Start the broker
+and InfluxDB first, then start the MQTT reader and Grafana. The dashboard
+uses a read-only token scoped to the CargoBob bucket.
 
-- Confirm the target and test a PlatformIO upload and scheduler execution.
-- Exercise the sensors with controlled environmental, light, proximity, and motion changes. Record readings with units and timestamps.
-- Verify local acknowledgement, at least two MQTT control actions, visible or audible output changes, and acknowledgements that report actual state. Include invalid commands and record command latency.
-- Disconnect Wi-Fi or the broker and verify local responsiveness and recovery. Verify InfluxDB logging and Grafana history during a sustained run.
-- Record test conditions, expected and observed results, pass/fail status, and hardware limitations in the project repository.
+| Measurement | Data |
+| --- | --- |
+| `cargo_telemetry` | Temperature in °C, relative humidity in %, light and proximity counts, accelerometer and gyroscope axes, and rotation magnitude |
+| `cargo_status` | Device connection and alarm state |
+| `cargo_command` | Requested command, board result and resulting state, and whether the buzzer is enabled |
 
-## Spark-1 HW1.1 sensor diagnostics
+The dashboard shows fresh readings, armed and alarm status, tilt in
+degrees, rotation activity, and recent remote commands with the actual
+board response. Tilt is estimated from the accelerometer relative to the
+board's face-up position. Motion can temporarily affect that estimate.
+The local broker, ingestion, database, and dashboard installations are
+maintained separately from this firmware repository.
 
-Adapted from the [RT-Spark firmware branch at commit 03def455](https://github.com/msyennna/rt-spark-edge-ai-consumer-product/tree/03def455632edebfbc782ec7682f83c1780c21d1). Its sensor test notes describe observations on the contributor's board. Confirm your MCU, board revision, pins, and fitted parts before uploading. The assignment lists AHT10, while the reference board notes identify AHT21. A shared address alone is insufficient to identify the fitted part.
+## Firmware and hardware
 
-Build this profile with `pio run -e cargobob_spark1_hw11`. It runs two additional priority-1 FreeRTOS tasks, each with a 384-word stack and a two-second diagnostic period. Error code 6 in `cargobob_boot_error` indicates probe queue or task creation failed. Probe readings feed the acquisition queue and are visible in the debugger. The Wi-Fi profile also publishes them.
+CargoBob uses STM32CubeF4 HAL and FreeRTOS with PlatformIO. The sensor
+tasks publish complete samples and validity flags to one-entry queues.
+Acquisition combines them, and both control and communications can read
+the latest snapshot. The communications task owns lwIP and forwards
+commands to control through a separate queue.
 
-| Sensor | Contributor's reference wiring | Debugger evidence and calibration status |
-| --- | --- | --- |
-| AHT21 | PE0 SCL, PE1 SDA, software I2C, address 0x38 | Check `g_aht_sample_valid` and `g_aht_crc_ok` before reading `g_aht_temperature_centi_c` and `g_aht_humidity_centi_pct`. Divide each by 100. The internal calibration flag was observed. Accuracy against a reference instrument remains unverified. |
-| AP3216C | PF1 SCL, PF0 SDA, I2C2, address 0x1E | Check `g_ap3216c_sample_valid` and `g_ap3216c_ps_valid` before using raw light/proximity counts. The 60/120 proximity thresholds were for bench testing. Repeat near/away trials in the CargoBob enclosure before choosing alarm thresholds. |
-| ICM20608 | PF1 SCL, PF0 SDA, I2C2, address 0x68 | Check `g_icm20608_whoami` for 0xAF and `g_imu_sample_valid` before using the raw `g_accel_*` and `g_gyro_*` values. No axis offsets or motion thresholds were validated. |
+| Task | Timing | Priority | Stack (words) |
+| --- | --- | ---: | ---: |
+| AHT21 and I2C2 probes | 2 s | 1 each | 384 each |
+| Acquire | 2 s | 2 | 256 |
+| Control | 50 ms | 3 | 256 |
+| Communicate | 10 ms poll in the Wi-Fi profile, 5 s telemetry interval | 1 | 1536 Wi-Fi, 384 bench |
 
-The diagnostic sample period is too slow to characterize brief impacts. Test the assigned board for repeatable samples and establish a faster IMU period before implementing impact alerts. Confirm redistribution terms with the contributor before publishing the adapted code.
+| Hardware | Use and verification |
+| --- | --- |
+| AHT21 | Temperature and humidity verified on the assigned board. Software I2C on PE0/PE1, address `0x38`. The brief lists AHT10. The Spark-1 HW1.1 reference and tested driver use AHT21. |
+| AP3216C | Ambient light and proximity verified. I2C2 on PF1/PF0, address `0x1E`. |
+| ICM20608 | Acceleration, rotation, and tilt verified. Same I2C2 bus, address `0x68`. The current sample period is suited to deliberate handling tests. Brief impacts would need faster sampling. |
+| KEY_UP and buzzer | Local mute and repeating alarm verified. PC5 is the active-low button. PB0 uses TIM3 channel 3 for the buzzer. |
+| Red LED | Firmware drives PF12 during the alert. Its physical behavior and assumed active-low polarity still need a separate check. |
+| RW007 Wi-Fi | SPI2 uses PB13 for SCK, PC2 for MISO, and PC3 for MOSI. PF10 selects the module, PG11 is INT/BUSY, and PG15 resets the module. PB12 keeps shared SPI flash deselected. |
+| LCD, LED matrix, IR, RTC, SPI flash, and microSD | The final board inventory and any relevant fitment or usage checks remain to be recorded. |
+
+For bring-up, inspect `cargobob_boot_error`, `cargobob_control_snapshot`,
+`cargobob_network_state`, and `cargobob_mqtt_telemetry_sent` in the debugger.
+Verify MQTT delivery with a subscriber, then confirm it reaches Grafana.
+
+## Verification status
+
+Hardware tests covered all three sensors, the local alarm and mute button,
+remote arm and disarm acknowledgments, remote mute during an opening,
+rejection of invalid commands, broker access restrictions, and telemetry
+recovery after broker and Wi-Fi module interruptions. Grafana showed the
+change during rotation and a return toward level after tilting.
+
+Remaining submission checks are a sustained run, active-alarm remote
+disarm, separate red LED verification, and final hardware inventory and
+demo evidence.
+
+## References
+
+- [RT-Spark sensor code and diagnostic notes](https://github.com/msyennna/rt-spark-edge-ai-consumer-product/tree/03def455632edebfbc782ec7682f83c1780c21d1)
+- [Spark-1 MQTT board example](https://github.com/RT-Thread-Studio/sdk-bsp-stm32f407-spark/tree/4c284fc3efb2b4c64d16973b032bcab5518a4523/projects/05_iot_mqtt)
+- [RW007 host driver](https://github.com/RT-Thread-packages/rw007/tree/94df57f856bc2e8661022a379aa1c3d6a3bc5149)
+- [Third-party license files](third_party)

@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <string.h>
 
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
@@ -6,9 +7,7 @@
 #include "task.h"
 #include "sensor_samples.h"
 
-#ifdef CARGOBOB_WIFI_MQTT
 #include "cargobob_network.h"
-#endif
 
 #ifdef CARGOBOB_SPARK1_HW11_SENSORS
 #include "aht21_probe.h"
@@ -60,6 +59,7 @@ static void acquire(void *argument)
 enum {
     OPENING_LIGHT_THRESHOLD = 25,
     OPENING_PROXIMITY_THRESHOLD = 60,
+    OPENING_NEAR_ZERO_THRESHOLD = 20,
     OPENING_CONFIRMATION_SAMPLES = 2,
     OPENING_MAX_SAMPLE_GAP_MS = 3000,
     OPENING_BUZZER_HZ = 2000,
@@ -67,17 +67,12 @@ enum {
     MUTE_BUTTON_DEBOUNCE_MS = 50
 };
 
-typedef enum {
-    WAITING_FOR_COVER,
-    OPENING_ARMED,
-    OPENING_ALERT
-} OpeningState;
-
 // Spark-1 red LED on PF12. SET is the working assumption for off.
 static const uint16_t opening_led_pin = GPIO_PIN_12;
 static const GPIO_PinState opening_led_off = GPIO_PIN_SET;
 static const GPIO_PinState opening_led_on = GPIO_PIN_RESET;
 volatile OpeningState cargobob_opening_state = WAITING_FOR_COVER;
+static uint8_t matching_opening_samples;
 
 static void initialize_opening_led(void)
 {
@@ -166,36 +161,116 @@ static void set_opening_buzzer(bool active, uint32_t now)
     buzzer_phase_started_ms = now;
 }
 
+static void mute_opening_alarm(uint32_t now)
+{
+    cargobob_alarm_muted = true;
+    if (cargobob_buzzer_ready) {
+        set_opening_buzzer(false, now);
+    }
+}
+
+#ifdef CARGOBOB_WIFI_MQTT
+static AlarmStatus alarm_status(void)
+{
+    const OpeningState state = cargobob_opening_state;
+    const bool muted = cargobob_alarm_muted;
+    return (AlarmStatus) {
+        .state = state,
+        .muted = muted,
+        .buzzer_enabled = cargobob_buzzer_ready && state == OPENING_ALERT && !muted
+    };
+}
+
+static void handle_remote_command(uint32_t now)
+{
+    static struct {
+        AlarmCommand command;
+        AlarmResult result;
+    } recent[8];
+    static unsigned next_recent;
+
+    AlarmCommand command;
+    if (!cargobob_receive_command(&command)) {
+        return;
+    }
+    for (unsigned index = 0; index < sizeof recent / sizeof recent[0]; ++index) {
+        if (strcmp(command.id, recent[index].command.id) == 0) {
+            const AlarmResult result = command.action == recent[index].command.action ?
+                                       recent[index].result : ALARM_COMMAND_INVALID_ACTION;
+            cargobob_acknowledge_command(&command, result, alarm_status());
+            return;
+        }
+    }
+
+    AlarmResult result = ALARM_COMMAND_APPLIED;
+    switch (command.action) {
+    case ALARM_COMMAND_ARM:
+        if (cargobob_opening_state == OPENING_DISARMED) {
+            matching_opening_samples = 0;
+            cargobob_opening_state = WAITING_FOR_COVER;
+        }
+        break;
+    case ALARM_COMMAND_DISARM:
+        matching_opening_samples = 0;
+        cargobob_opening_state = OPENING_DISARMED;
+        cargobob_alarm_muted = false;
+        HAL_GPIO_WritePin(GPIOF, opening_led_pin, opening_led_off);
+        if (cargobob_buzzer_ready) {
+            set_opening_buzzer(false, now);
+        }
+        break;
+    case ALARM_COMMAND_MUTE:
+        if (cargobob_opening_state == OPENING_ALERT) {
+            mute_opening_alarm(now);
+        } else {
+            result = ALARM_COMMAND_NO_ALERT;
+        }
+        break;
+    default:
+        result = ALARM_COMMAND_INVALID_ACTION;
+        break;
+    }
+    recent[next_recent].command = command;
+    recent[next_recent].result = result;
+    next_recent = (next_recent + 1u) % (sizeof recent / sizeof recent[0]);
+    cargobob_acknowledge_command(&command, result, alarm_status());
+}
+#endif
+
 static void check_opening(const OpticalMotionSample *sample)
 {
     static bool have_previous;
     static uint32_t previous_ms;
-    static uint8_t matching_samples;
+
+    if (cargobob_opening_state == OPENING_DISARMED) {
+        return;
+    }
 
     // Control can see the same optical reading in many snapshots.
     if (have_previous && sample->completed_ms == previous_ms) {
         return;
     }
     if (!have_previous || sample->completed_ms - previous_ms > OPENING_MAX_SAMPLE_GAP_MS) {
-        matching_samples = 0;
+        matching_opening_samples = 0;
     }
     have_previous = true;
     previous_ms = sample->completed_ms;
 
     const bool waiting_for_open = cargobob_opening_state == OPENING_ARMED;
-    const bool looks_open = sample->light_raw >= OPENING_LIGHT_THRESHOLD &&
-                            sample->proximity_raw <= OPENING_PROXIMITY_THRESHOLD;
+    const bool looks_open = sample->proximity_raw <= OPENING_NEAR_ZERO_THRESHOLD ||
+                            (sample->light_raw >= OPENING_LIGHT_THRESHOLD &&
+                             sample->proximity_raw <= OPENING_PROXIMITY_THRESHOLD);
     const bool looks_covered = sample->light_raw < OPENING_LIGHT_THRESHOLD &&
                                sample->proximity_raw > OPENING_PROXIMITY_THRESHOLD;
     if (!sample->light_valid || !sample->proximity_valid ||
         !(waiting_for_open ? looks_open : looks_covered)) {
-        matching_samples = 0;
+        matching_opening_samples = 0;
         return;
     }
-    if (++matching_samples < OPENING_CONFIRMATION_SAMPLES) {
+    if (++matching_opening_samples < OPENING_CONFIRMATION_SAMPLES) {
         return;
     }
-    matching_samples = 0;
+    matching_opening_samples = 0;
     cargobob_opening_state = waiting_for_open ? OPENING_ALERT : OPENING_ARMED;
     cargobob_alarm_muted = false;
     HAL_GPIO_WritePin(GPIOF, opening_led_pin,
@@ -221,11 +296,11 @@ static void control(void *argument)
         }
 #ifdef CARGOBOB_SPARK1_HW11_SENSORS
         const uint32_t now = HAL_GetTick();
+#ifdef CARGOBOB_WIFI_MQTT
+        handle_remote_command(now);
+#endif
         if (mute_button_pressed(now) && cargobob_opening_state == OPENING_ALERT) {
-            cargobob_alarm_muted = true;
-            if (cargobob_buzzer_ready) {
-                set_opening_buzzer(false, now);
-            }
+            mute_opening_alarm(now);
         }
         if (cargobob_buzzer_ready && cargobob_opening_state == OPENING_ALERT &&
             !cargobob_alarm_muted && now - buzzer_phase_started_ms >= OPENING_BUZZER_PULSE_MS) {
@@ -257,11 +332,9 @@ static void communicate(void *argument)
             last_publish_ms = now;
             cargobob_telemetry_snapshot = snapshot;
             taskENTER_CRITICAL();
-            const OpeningState state = cargobob_opening_state;
-            const bool muted = cargobob_alarm_muted;
+            const AlarmStatus status = alarm_status();
             taskEXIT_CRITICAL();
-            cargobob_network_publish(&snapshot, state != WAITING_FOR_COVER,
-                                     state == OPENING_ALERT, muted);
+            cargobob_network_publish(&snapshot, status);
         }
         vTaskDelay(pdMS_TO_TICKS(10));
 #else
@@ -310,6 +383,9 @@ int main(void)
 
 #ifdef CARGOBOB_WIFI_MQTT
     const uint16_t communication_stack_words = 1536;
+    if (!cargobob_command_queues_init()) {
+        stop(7);
+    }
 #else
     const uint16_t communication_stack_words = 384;
 #endif
